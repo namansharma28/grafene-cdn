@@ -6,11 +6,15 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"mime"
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,9 +24,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/google/uuid"
+	"golang.org/x/image/draw"
 )
 
-const maxUploadBytes = 4 << 20 // 4 MB (fits Vercel serverless body limit)
+const (
+	maxUploadBytes = 4 << 20 // 4 MB (fits Vercel serverless body limit)
+	maxResizeDim   = 2400
+)
 
 var allowedMIMEs = map[string]string{
 	"image/jpeg":      ".jpg",
@@ -97,7 +105,7 @@ func Handler() http.Handler {
 	mux.HandleFunc("/health", handleHealth)
 	mux.HandleFunc("/upload", handleUpload)
 	mux.HandleFunc("/presign", handlePresign)
-	mux.HandleFunc("/", handleGetObject)
+	mux.HandleFunc("/", handleObject)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p := r.URL.Query().Get("path"); p != "" {
@@ -160,7 +168,6 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	if contentType == "" {
 		contentType = http.DetectContentType(data)
 	}
-	// Strip parameters like ; charset=utf-8
 	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil {
 		contentType = mediaType
 	}
@@ -245,12 +252,7 @@ func handlePresign(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func handleGetObject(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-		return
-	}
-
+func handleObject(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 	if key == "" || key == "." || strings.Contains(key, "..") {
 		http.NotFound(w, r)
@@ -259,7 +261,32 @@ func handleGetObject(w http.ResponseWriter, r *http.Request) {
 
 	svc, err := getService()
 	if err != nil {
-		http.Error(w, "storage unavailable", http.StatusInternalServerError)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "storage unavailable"})
+		return
+	}
+
+	if r.Method == http.MethodDelete {
+		if !authorize(r, svc.apiKey) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		_, err := svc.client.DeleteObject(r.Context(), &s3.DeleteObjectInput{
+			Bucket: aws.String(svc.bucket),
+			Key:    aws.String(key),
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to delete object"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"deleted": true,
+			"key":     key,
+		})
+		return
+	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 
@@ -273,19 +300,126 @@ func handleGetObject(w http.ResponseWriter, r *http.Request) {
 	}
 	defer out.Body.Close()
 
-	if out.ContentType != nil && *out.ContentType != "" {
-		w.Header().Set("Content-Type", *out.ContentType)
+	contentType := ""
+	if out.ContentType != nil {
+		contentType = *out.ContentType
 	}
+
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("CDN-Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("X-Robots-Tag", "noindex")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	if r.Method == http.MethodHead {
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+
+	reqW := parsePositiveInt(r.URL.Query().Get("w"), maxResizeDim)
+	reqH := parsePositiveInt(r.URL.Query().Get("h"), maxResizeDim)
+	quality := parseQuality(r.URL.Query().Get("q"))
+
+	if (reqW > 0 || reqH > 0) && (contentType == "image/jpeg" || contentType == "image/png") {
+		raw, err := io.ReadAll(out.Body)
+		if err != nil {
+			http.Error(w, "failed to read image", http.StatusBadGateway)
+			return
+		}
+		if resized, outType, ok := resizeImage(raw, contentType, reqW, reqH, quality); ok {
+			w.Header().Set("Content-Type", outType)
+			w.Header().Set("Content-Length", strconv.Itoa(len(resized)))
+			_, _ = w.Write(resized)
+			return
+		}
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		_, _ = w.Write(raw)
+		return
+	}
+
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
 	_, _ = io.Copy(w, out.Body)
+}
+
+func resizeImage(raw []byte, contentType string, targetW, targetH, quality int) ([]byte, string, bool) {
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, "", false
+	}
+
+	bounds := src.Bounds()
+	origW := bounds.Dx()
+	origH := bounds.Dy()
+	if origW <= 0 || origH <= 0 {
+		return nil, "", false
+	}
+
+	newW, newH := origW, origH
+	if targetW > 0 && targetH > 0 {
+		newW = targetW
+		newH = targetH
+	} else if targetW > 0 {
+		newW = targetW
+		newH = max(1, (origH*targetW)/origW)
+	} else if targetH > 0 {
+		newH = targetH
+		newW = max(1, (origW*targetH)/origH)
+	}
+
+	// Avoid upscaling unnecessarily if requested dimensions exceed original
+	if newW >= origW && newH >= origH {
+		return nil, "", false
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), src, bounds, draw.Over, nil)
+
+	var buf bytes.Buffer
+	if contentType == "image/png" {
+		if err := png.Encode(&buf, dst); err != nil {
+			return nil, "", false
+		}
+		return buf.Bytes(), "image/png", true
+	}
+
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, "", false
+	}
+	return buf.Bytes(), "image/jpeg", true
+}
+
+func parsePositiveInt(val string, maxVal int) int {
+	if val == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if n > maxVal {
+		return maxVal
+	}
+	return n
+}
+
+func parseQuality(val string) int {
+	if val == "" {
+		return 85
+	}
+	n, err := strconv.Atoi(val)
+	if err != nil || n < 10 {
+		return 85
+	}
+	if n > 100 {
+		return 100
+	}
+	return n
 }
 
 func authorize(r *http.Request, expected string) bool {
