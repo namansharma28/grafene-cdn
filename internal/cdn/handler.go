@@ -98,7 +98,16 @@ func Handler() http.Handler {
 	mux.HandleFunc("/upload", handleUpload)
 	mux.HandleFunc("/presign", handlePresign)
 	mux.HandleFunc("/", handleGetObject)
-	return mux
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p := r.URL.Query().Get("path"); p != "" {
+			if !strings.HasPrefix(p, "/") {
+				p = "/" + p
+			}
+			r.URL.Path = p
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
