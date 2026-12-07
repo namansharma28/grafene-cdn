@@ -10,7 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -242,7 +242,7 @@ func handleGetObject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
+	key := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
 	if key == "" || key == "." || strings.Contains(key, "..") {
 		http.NotFound(w, r)
 		return
@@ -268,6 +268,7 @@ func handleGetObject(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", *out.ContentType)
 	}
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("CDN-Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("X-Robots-Tag", "noindex")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
